@@ -5,6 +5,9 @@ import Metal
 @_silgen_name("neon_dot_f32")
 func neonDotF32(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ n: UInt64) -> Float
 
+@_silgen_name("carbon_neon_dot_f32")
+func carbonNeonDotF32(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ n: UInt64) -> Float
+
 // ============================================================================
 // Deterministic PRNG (SplitMix64) & Helpers
 // ============================================================================
@@ -80,6 +83,30 @@ func swiftDotSIMD4(_ a: UnsafeBufferPointer<Float>, _ b: UnsafeBufferPointer<Flo
     return s[0] + s[1] + s[2] + s[3]
 }
 
+/// 5. Carbon 8x SIMD4<Float> Swift (-O): 8 independent accumulators (32 floats/iter)
+@inline(never)
+func swiftDotSIMD8(_ a: UnsafeBufferPointer<Float>, _ b: UnsafeBufferPointer<Float>) -> Float {
+    let n = a.count
+    let baseA = UnsafeRawPointer(a.baseAddress!).assumingMemoryBound(to: SIMD4<Float>.self)
+    let baseB = UnsafeRawPointer(b.baseAddress!).assumingMemoryBound(to: SIMD4<Float>.self)
+    let chunks = n / 32
+    var a0 = SIMD4<Float>.zero, a1 = SIMD4<Float>.zero, a2 = SIMD4<Float>.zero, a3 = SIMD4<Float>.zero
+    var a4 = SIMD4<Float>.zero, a5 = SIMD4<Float>.zero, a6 = SIMD4<Float>.zero, a7 = SIMD4<Float>.zero
+    for i in 0..<chunks {
+        let idx = i * 8
+        a0.addProduct(baseA[idx],     baseB[idx])
+        a1.addProduct(baseA[idx + 1], baseB[idx + 1])
+        a2.addProduct(baseA[idx + 2], baseB[idx + 2])
+        a3.addProduct(baseA[idx + 3], baseB[idx + 3])
+        a4.addProduct(baseA[idx + 4], baseB[idx + 4])
+        a5.addProduct(baseA[idx + 5], baseB[idx + 5])
+        a6.addProduct(baseA[idx + 6], baseB[idx + 6])
+        a7.addProduct(baseA[idx + 7], baseB[idx + 7])
+    }
+    let s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+    return s[0] + s[1] + s[2] + s[3]
+}
+
 // ============================================================================
 // Q4_0 Quantization (matches Metal struct Q4Block: 2-byte scale + 16-byte qs)
 // ============================================================================
@@ -144,6 +171,47 @@ func quantizeToQ4_SoA(fp16: UnsafePointer<Float16>, count: Int) -> (qs: Data, sc
                     let q0 = UInt8(clamping: Int(round(v0)) + 8) & 0x0F
                     let q1 = UInt8(clamping: Int(round(v1)) + 8) & 0x0F
                     qPtr[j] = q0 | (q1 << 4)
+                }
+            }
+        }
+    }
+    return (qsData, scalesData)
+}
+
+func quantizeToQ4_Carbon(fp16: UnsafePointer<Float16>, count: Int) -> (qs: Data, scales: Data) {
+    precondition(count % 32 == 0)
+    let numBlocks = count / 32
+    var qsData = Data(count: numBlocks * 16)
+    var scalesData = Data(count: numBlocks * 2)
+    qsData.withUnsafeMutableBytes { qRaw in
+        scalesData.withUnsafeMutableBytes { sRaw in
+            let qDst = qRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let sDst = sRaw.baseAddress!.assumingMemoryBound(to: Float16.self)
+            for b in 0..<numBlocks {
+                let src = fp16 + b * 32
+                var maxAbs: Float = 0.0
+                for i in 0..<32 {
+                    let v = abs(Float(src[i]))
+                    if v > maxAbs { maxAbs = v }
+                }
+                let scale: Float = maxAbs > 0 ? (maxAbs / 7.0) : 0.0
+                let invScale: Float = scale > 0 ? (1.0 / scale) : 0.0
+                sDst[b] = Float16(scale)
+                let qPtr = qDst + b * 16
+                // Marlin-style IEEE-754 binary16 bit-unpack layout:
+                // Each 32-bit word c (0..3) packs 8 weights [8*c + 0..7] across its two 16-bit halves
+                // so (w & 0x000F000F) | 0x64006400 -> (w0, w1) and (w & 0x00F000F0) | 0x54005400 -> (w2, w3)
+                // directly as IEEE-754 half2 with ZERO integer-to-float conversion instructions!
+                for c in 0..<4 {
+                    let base = 8 * c
+                    func qNib(_ idx: Int) -> UInt8 {
+                        let v = Float(src[idx]) * invScale
+                        return UInt8(clamping: Int(round(v)) + 8) & 0x0F
+                    }
+                    qPtr[4 * c + 0] = qNib(base + 0) | (qNib(base + 2) << 4)
+                    qPtr[4 * c + 1] = qNib(base + 4) | (qNib(base + 6) << 4)
+                    qPtr[4 * c + 2] = qNib(base + 1) | (qNib(base + 3) << 4)
+                    qPtr[4 * c + 3] = qNib(base + 5) | (qNib(base + 7) << 4)
                 }
             }
         }
@@ -239,10 +307,20 @@ func runCPUBenchmarks(profileMode: Bool) {
         let rRaw = a.withUnsafeBufferPointer { ap in
             b.withUnsafeBufferPointer { bp in rawCode.dotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
         }
+        let rSimd8 = a.withUnsafeBufferPointer { ap in
+            b.withUnsafeBufferPointer { bp in swiftDotSIMD8(ap, bp) }
+        }
+        let rCarbonAsm = a.withUnsafeBufferPointer { ap in
+            b.withUnsafeBufferPointer { bp in carbonNeonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        }
+        let rCarbonRaw = a.withUnsafeBufferPointer { ap in
+            b.withUnsafeBufferPointer { bp in rawCode.carbonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        }
 
         let relErr: (Float) -> Float = { abs($0 - ref) / max(abs(ref), 1e-6) }
-        precondition(relErr(rSimd) < 1e-4 && relErr(rAsm) < 1e-4 && relErr(rRaw) < 1e-4,
-                     "CPU verification failed! ref=\(ref) simd=\(rSimd) asm=\(rAsm) raw=\(rRaw)")
+        precondition(relErr(rSimd) < 1e-4 && relErr(rAsm) < 1e-4 && relErr(rRaw) < 1e-4 &&
+                     relErr(rSimd8) < 1e-4 && relErr(rCarbonAsm) < 1e-4 && relErr(rCarbonRaw) < 1e-4,
+                     "CPU verification failed! ref=\(ref) cAsm=\(rCarbonAsm) cRaw=\(rCarbonRaw)")
 
         let iters = profileMode ? 200_000 : (n == 4096 ? 50_000 : 2_000)
 
@@ -270,10 +348,13 @@ func runCPUBenchmarks(profileMode: Bool) {
             return (dt, sink)
         }
 
-        let tScalar = timeIt { ap, bp in swiftDotScalar(ap, bp) }
-        let tSIMD   = timeIt { ap, bp in swiftDotSIMD4(ap, bp) }
-        let tAsm    = timeIt { ap, bp in neonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
-        let tRaw    = timeIt { ap, bp in rawCode.dotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        let tScalar    = timeIt { ap, bp in swiftDotScalar(ap, bp) }
+        let tSIMD      = timeIt { ap, bp in swiftDotSIMD4(ap, bp) }
+        let tAsm       = timeIt { ap, bp in neonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        let tRaw       = timeIt { ap, bp in rawCode.dotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        let tSIMD8     = timeIt { ap, bp in swiftDotSIMD8(ap, bp) }
+        let tCarbonAsm = timeIt { ap, bp in carbonNeonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
+        let tCarbonRaw = timeIt { ap, bp in rawCode.carbonDotF32(ap.baseAddress!, bp.baseAddress!, UInt64(n)) }
 
         let bytes = Double(n * 2 * 4)
         let regime = n == 4096 ? "L1-resident (hidden dim D=4096)" : "L2/RAM (vocab dim V=131,072)"
@@ -282,8 +363,11 @@ func runCPUBenchmarks(profileMode: Bool) {
         print("  \(pad("2. Disasm-guided Swift (4x SIMD4<Float>)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tSIMD.us, bytes / (tSIMD.us * 1e3), tScalar.us / tSIMD.us))
         print("  \(pad("3. Hand-written ARM64 NEON (.s assembly)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tAsm.us, bytes / (tAsm.us * 1e3), tScalar.us / tAsm.us))
         print("  \(pad("4. Raw ARM64 NEON machine code (88B JIT)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tRaw.us, bytes / (tRaw.us * 1e3), tScalar.us / tRaw.us))
+        print("  \(pad("5. Carbon Swift (8x SIMD4<Float>)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tSIMD8.us, bytes / (tSIMD8.us * 1e3), tScalar.us / tSIMD8.us))
+        print("  \(pad("6. Carbon ARM64 NEON (8x .s assembly)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tCarbonAsm.us, bytes / (tCarbonAsm.us * 1e3), tScalar.us / tCarbonAsm.us))
+        print("  \(pad("7. Carbon Raw ARM64 NEON (160B MAP_JIT)", 42)) | " + String(format: "%8.3f us | %6.1f GB/s | %5.2fx", tCarbonRaw.us, bytes / (tCarbonRaw.us * 1e3), tScalar.us / tCarbonRaw.us))
         // Prevent dead-code elimination
-        if (tScalar.sink + tSIMD.sink + tAsm.sink + tRaw.sink).isNaN { print("nan") }
+        if (tScalar.sink + tSIMD.sink + tAsm.sink + tRaw.sink + tSIMD8.sink + tCarbonAsm.sink + tCarbonRaw.sink).isNaN { print("nan") }
     }
 }
 
@@ -326,7 +410,10 @@ func runGPUBenchmarks(mode: String) throws {
     let psoQ4GateUpSoA = try makePSO("opt_fused_gate_up_swiglu_q4_soa")
     let psoQ4DownSoA   = try makePSO("opt_fused_down_residual_q4_soa")
 
-    print("GPU: \(device.name) | simdWidth=\(psoOptGateUp.threadExecutionWidth) | maxTG: FP16=\(psoOptGateUp.maxTotalThreadsPerThreadgroup), Q4_AoS=\(psoQ4GateUp.maxTotalThreadsPerThreadgroup), Q4_SoA=\(psoQ4GateUpSoA.maxTotalThreadsPerThreadgroup)")
+    let psoCarbonGateUp = try makePSO("carbon_fused_rmsnorm_gate_up_swiglu_q4")
+    let psoCarbonDown   = try makePSO("carbon_fused_down_residual_q4")
+
+    print("GPU: \(device.name) | simdWidth=\(psoOptGateUp.threadExecutionWidth) | maxTG: FP16=\(psoOptGateUp.maxTotalThreadsPerThreadgroup), Q4_AoS=\(psoQ4GateUp.maxTotalThreadsPerThreadgroup), Q4_SoA=\(psoQ4GateUpSoA.maxTotalThreadsPerThreadgroup), Carbon_Q4=\(psoCarbonGateUp.maxTotalThreadsPerThreadgroup)/\(psoCarbonDown.maxTotalThreadsPerThreadgroup)")
 
     let D = 4096
     let M = 11008
@@ -377,6 +464,17 @@ func runGPUBenchmarks(mode: String) throws {
     let bufSoAUpS   = soaUp.scales.withUnsafeBytes   { device.makeBuffer(bytes: $0.baseAddress!, length: soaUp.scales.count,   options: .storageModeShared)! }
     let bufSoADownQ = soaDown.qs.withUnsafeBytes     { device.makeBuffer(bytes: $0.baseAddress!, length: soaDown.qs.count,     options: .storageModeShared)! }
     let bufSoADownS = soaDown.scales.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: soaDown.scales.count, options: .storageModeShared)! }
+
+    let carbonGate = quantizeToQ4_Carbon(fp16: bufWGate.contents().assumingMemoryBound(to: Float16.self), count: M * D)
+    let carbonUp   = quantizeToQ4_Carbon(fp16: bufWUp.contents().assumingMemoryBound(to: Float16.self), count: M * D)
+    let carbonDown = quantizeToQ4_Carbon(fp16: bufWDown.contents().assumingMemoryBound(to: Float16.self), count: D * M)
+
+    let bufCarbonGateQ = carbonGate.qs.withUnsafeBytes     { device.makeBuffer(bytes: $0.baseAddress!, length: carbonGate.qs.count,     options: .storageModeShared)! }
+    let bufCarbonGateS = carbonGate.scales.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: carbonGate.scales.count, options: .storageModeShared)! }
+    let bufCarbonUpQ   = carbonUp.qs.withUnsafeBytes       { device.makeBuffer(bytes: $0.baseAddress!, length: carbonUp.qs.count,       options: .storageModeShared)! }
+    let bufCarbonUpS   = carbonUp.scales.withUnsafeBytes   { device.makeBuffer(bytes: $0.baseAddress!, length: carbonUp.scales.count,   options: .storageModeShared)! }
+    let bufCarbonDownQ = carbonDown.qs.withUnsafeBytes     { device.makeBuffer(bytes: $0.baseAddress!, length: carbonDown.qs.count,     options: .storageModeShared)! }
+    let bufCarbonDownS = carbonDown.scales.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: carbonDown.scales.count, options: .storageModeShared)! }
 
     // Reference CPU oracle
     let xF32 = (0..<D).map { Float(bufX.contents().assumingMemoryBound(to: Float16.self)[$0]) }
@@ -649,6 +747,48 @@ func runGPUBenchmarks(mode: String) throws {
         return ((cb.gpuEndTime - cb.gpuStartTime) * 1e6, (nowSeconds() - t0) * 1e6)
     }
 
+    func runStage4CarbonQ4() -> (gpuUs: Double, wallUs: Double) {
+        let t0 = nowSeconds()
+        let cb = queue.makeCommandBuffer()!
+        let enc = cb.makeComputeCommandEncoder()!
+
+        enc.setComputePipelineState(psoOptNorm)
+        enc.setBuffer(bufX, offset: 0, index: 0)
+        enc.setBuffer(bufNormW, offset: 0, index: 1)
+        enc.setBuffer(bufXNorm, offset: 0, index: 2)
+        enc.setBytes(&uD4, length: 4, index: 3)
+        enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+        enc.setComputePipelineState(psoCarbonGateUp)
+        enc.setBuffer(bufCarbonGateQ, offset: 0, index: 0)
+        enc.setBuffer(bufCarbonGateS, offset: 0, index: 1)
+        enc.setBuffer(bufCarbonUpQ,   offset: 0, index: 2)
+        enc.setBuffer(bufCarbonUpS,   offset: 0, index: 3)
+        enc.setBuffer(bufXNorm,       offset: 0, index: 4)
+        enc.setBuffer(bufHidden,      offset: 0, index: 5)
+        enc.setBytes(&uM, length: 4, index: 6)
+        enc.setBytes(&uBlksD, length: 4, index: 7)
+        enc.dispatchThreadgroups(MTLSize(width: (M + 7) / 8, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.setComputePipelineState(psoCarbonDown)
+        enc.setBuffer(bufCarbonDownQ, offset: 0, index: 0)
+        enc.setBuffer(bufCarbonDownS, offset: 0, index: 1)
+        enc.setBuffer(bufHidden,      offset: 0, index: 2)
+        enc.setBuffer(bufX,           offset: 0, index: 3)
+        enc.setBuffer(bufOut,         offset: 0, index: 4)
+        enc.setBytes(&uD, length: 4, index: 5)
+        enc.setBytes(&uBlksM, length: 4, index: 6)
+        enc.dispatchThreadgroups(MTLSize(width: (D + 15) / 16, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return ((cb.gpuEndTime - cb.gpuStartTime) * 1e6, (nowSeconds() - t0) * 1e6)
+    }
+
     func run32LayersSingleCB(stage: String) -> (gpuMs: Double, wallMs: Double) {
         let t0 = nowSeconds()
         let cb = queue.makeCommandBuffer()!
@@ -657,6 +797,40 @@ func runGPUBenchmarks(mode: String) throws {
         for layer in 0..<32 {
             let inBuf  = (layer % 2 == 0) ? bufX : bufOut
             let outBuf = (layer % 2 == 0) ? bufOut : bufX
+
+            if stage == "carbon_q4" {
+                enc.setComputePipelineState(psoOptNorm)
+                enc.setBuffer(inBuf, offset: 0, index: 0)
+                enc.setBuffer(bufNormW, offset: 0, index: 1)
+                enc.setBuffer(bufXNorm, offset: 0, index: 2)
+                enc.setBytes(&uD4, length: 4, index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+
+                enc.setComputePipelineState(psoCarbonGateUp)
+                enc.setBuffer(bufCarbonGateQ, offset: 0, index: 0)
+                enc.setBuffer(bufCarbonGateS, offset: 0, index: 1)
+                enc.setBuffer(bufCarbonUpQ,   offset: 0, index: 2)
+                enc.setBuffer(bufCarbonUpS,   offset: 0, index: 3)
+                enc.setBuffer(bufXNorm,       offset: 0, index: 4)
+                enc.setBuffer(bufHidden,      offset: 0, index: 5)
+                enc.setBytes(&uM, length: 4, index: 6)
+                enc.setBytes(&uBlksD, length: 4, index: 7)
+                enc.dispatchThreadgroups(MTLSize(width: (M + 7) / 8, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                enc.setComputePipelineState(psoCarbonDown)
+                enc.setBuffer(bufCarbonDownQ, offset: 0, index: 0)
+                enc.setBuffer(bufCarbonDownS, offset: 0, index: 1)
+                enc.setBuffer(bufHidden,      offset: 0, index: 2)
+                enc.setBuffer(inBuf,          offset: 0, index: 3)
+                enc.setBuffer(outBuf,         offset: 0, index: 4)
+                enc.setBytes(&uD, length: 4, index: 5)
+                enc.setBytes(&uBlksM, length: 4, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: (D + 15) / 16, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                continue
+            }
 
             enc.setComputePipelineState(psoOptNorm)
             enc.setBuffer(inBuf, offset: 0, index: 0)
@@ -790,9 +964,10 @@ func runGPUBenchmarks(mode: String) throws {
     let optFP16    = benchStage("Stage 1:  Opt Fused FP16",       bytes: fp16Bytes, iters: 40, runStage1OptFP16)
     let optQ4      = benchStage("Stage 2:  Opt Fused Q4_0 (AoS)", bytes: q4Bytes,   iters: 60, runStage2OptQ4)
     let optQ4SoA   = benchStage("Stage 3:  Opt Fused Q4_0 (SoA)", bytes: q4Bytes,   iters: 60, runStage3OptQ4SoA)
+    let optCarbon  = benchStage("Stage 4:  Carbon AIR-Opt Q4_0",  bytes: q4Bytes,   iters: 60, runStage4CarbonQ4)
 
-    print(String(format: "\nSpeedups vs Stage 0b Baseline:  Opt FP16 = %.2fx  |  Q4 AoS = %.2fx  |  Q4 SoA = %.2fx (%.2fx over Opt FP16)",
-                 baseSingle / optFP16, baseSingle / optQ4, baseSingle / optQ4SoA, optFP16 / optQ4SoA))
+    print(String(format: "\nSpeedups vs Stage 0b Baseline:  Opt FP16 = %.2fx  |  Q4 AoS = %.2fx  |  Q4 SoA = %.2fx  |  Carbon Q4 = %.2fx (%.2fx over Q4 SoA, %.2fx over Opt FP16)",
+                 baseSingle / optFP16, baseSingle / optQ4, baseSingle / optQ4SoA, baseSingle / optCarbon, optQ4SoA / optCarbon, optFP16 / optCarbon))
 
     // 32-layer single-command-buffer end-to-end MLP decode (eliminates per-layer sync overhead!)
     // Each layer streams 270.5 MB (FP16) or 76.1 MB (Q4_0) > 48 MB SLC -> 8.66 GB / 2.43 GB total DRAM reads.
@@ -822,9 +997,10 @@ func runGPUBenchmarks(mode: String) throws {
                                                 medGPU, medWall, medWall - medGPU, gbps, gbps / 400.0 * 100.0, wallTokS, finiteOK ? "OK" : "NAN"))
     }
 
-    bench32L("32L Opt Fused FP16 (8.66 GB)", stage: "fp16",   bytesPerLayer: fp16Bytes, iters: 10)
-    bench32L("32L Opt Fused Q4_0 AoS (2.43 GB)", stage: "q4_aos", bytesPerLayer: q4Bytes,   iters: 15)
-    bench32L("32L Opt Fused Q4_0 SoA (2.43 GB)", stage: "q4_soa", bytesPerLayer: q4Bytes,   iters: 15)
+    bench32L("32L Opt Fused FP16 (8.66 GB)",     stage: "fp16",      bytesPerLayer: fp16Bytes, iters: 10)
+    bench32L("32L Opt Fused Q4_0 AoS (2.43 GB)", stage: "q4_aos",    bytesPerLayer: q4Bytes,   iters: 15)
+    bench32L("32L Opt Fused Q4_0 SoA (2.43 GB)", stage: "q4_soa",    bytesPerLayer: q4Bytes,   iters: 15)
+    bench32L("32L Carbon AIR-Opt Q4_0 (2.43 GB)",stage: "carbon_q4", bytesPerLayer: q4Bytes,   iters: 15)
 }
 
 // ============================================================================

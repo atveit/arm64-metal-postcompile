@@ -59,22 +59,23 @@ def test_swift_metal_neon_build_and_benchmark():
 
     # Verify all 32-layer single-CB decode runs finished with finite activations
     finite_ok = re.findall(r"finite=OK", out)
-    assert len(finite_ok) == 3, f"Expected 3 finite=OK 32L runs, got {len(finite_ok)}\n{out}"
+    assert len(finite_ok) == 4, f"Expected 4 finite=OK 32L runs, got {len(finite_ok)}\n{out}"
     assert "finite=NAN" not in out
 
-    # Verify GPU Stage 1 FP16 & Stage 3 Q4_0 achieved strong speedups over baseline
+    # Verify GPU Stage 1 FP16 & Stage 4 Carbon Q4_0 achieved strong speedups over baseline
     m_speedup = re.search(
-        r"Opt FP16 = ([0-9.]+)x\s+\|\s+Q4 AoS = ([0-9.]+)x\s+\|\s+Q4 SoA = ([0-9.]+)x",
+        r"Opt FP16 = ([0-9.]+)x\s+\|\s+Q4 AoS = ([0-9.]+)x\s+\|\s+Q4 SoA = ([0-9.]+)x\s+\|\s+Carbon Q4 = ([0-9.]+)x",
         out,
     )
     assert m_speedup is not None, f"Missing GPU speedup summary:\n{out}"
     assert float(m_speedup.group(1)) >= 4.0
-    assert float(m_speedup.group(3)) >= 10.0
+    assert float(m_speedup.group(4)) >= 10.0
 
-    # Verify CPU 4-way benchmark (including 88-byte raw ARM64 NEON MAP_JIT)
+    # Verify CPU benchmark (including 88B and 160B Carbon raw ARM64 NEON MAP_JIT)
     assert "4. Raw ARM64 NEON machine code (88B JIT)" in out
+    assert "7. Carbon Raw ARM64 NEON (160B MAP_JIT)" in out
     m_raw = re.search(
-        r"4\. Raw ARM64 NEON machine code \(88B JIT\)\s+\|\s+[0-9.]+ us \|\s+[0-9.]+ GB/s \|\s+([0-9.]+)x",
+        r"7\. Carbon Raw ARM64 NEON \(160B MAP_JIT\)\s+\|\s+[0-9.]+ us \|\s+[0-9.]+ GB/s \|\s+([0-9.]+)x",
         out,
     )
     assert m_raw is not None, f"Missing raw ARM64 NEON CPU result:\n{out}"
