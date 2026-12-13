@@ -22,7 +22,7 @@ Benchmarked on an **Apple M2 Max MacBook Pro** (12 CPU cores, 30 GPU cores, 32 G
 
 | Stage | 1-Layer GPU | 32L Single-CB Wall | Achieved BW (% of 400 GB/s) | 32L Wall tok/s | Cosine vs FP32 |
 |---|---:|---:|---:|---:|---:|
-| **Stage 0b: Baseline FP16 (1 CB)** | 7,798 µs | 256.8 ms *(32 syncs)* | 34.7 GB/s (8.7%) | 3.9 tok/s | `1.000000` |
+| **Stage 0b: Baseline FP16 (1 CB)** | 7,798 µs | 255.6 ms *(32 syncs)* | 34.7 GB/s (8.7%) | 3.9 tok/s | `1.000000` |
 | **Stage 1: Opt Fused FP16** | **756.5 µs** *(10.3×)* | **24.97 ms** *(0.26 ms sync)* | **357.6 GB/s (89.4%)** | **40.0 tok/s** | `1.000000` |
 | **Stage 2: Opt Fused Q4_0 (AoS)** | **251.0 µs** *(31.1×)* | **8.09 ms** *(0.22 ms sync)* | **303.1 GB/s (75.8%)** | **123.6 tok/s** | `0.999722` |
 | **Stage 3: Opt Fused Q4_0 (SoA)** | **246.0 µs** *(31.7×)* | **8.12 ms** *(0.24 ms sync)* | **309.3 GB/s (77.3%)** | **123.2 tok/s** | `0.999722` |
